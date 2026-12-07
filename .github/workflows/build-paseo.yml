@@ -5,6 +5,7 @@ on:
     branches: [ "main" ]
     paths:
       - 'paseo-custom/**'
+      - '.github/workflows/build-paseo.yml'
   schedule:
     - cron: '0 2 * * *'
   workflow_dispatch:
@@ -14,6 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.compare.outputs.should_build }}
+      deps_hash: ${{ steps.get-versions.outputs.hash }}
+      paseo_base_digest: ${{ steps.get-versions.outputs.paseo_base_digest }}
+      claude_ver: ${{ steps.get-versions.outputs.claude_ver }}
+      codex_ver: ${{ steps.get-versions.outputs.codex_ver }}
+      opencode_ver: ${{ steps.get-versions.outputs.opencode_ver }}
+      pi_ver: ${{ steps.get-versions.outputs.pi_ver }}
     steps:
       - name: Ottieni le ultime versioni di Paseo e di tutti gli agenti
         id: get-versions
@@ -24,13 +31,13 @@ jobs:
           # il repository GitHub getpaseo/paseo non e' pubblico e le API
           # releases/commits restituiscono sempre "null".
           GHCR_TOKEN=$(curl -sf "https://ghcr.io/token?scope=repository:getpaseo/paseo:pull&service=ghcr.io" | jq -r '.token')
-          PASEO_VER=$(curl -sfI \
+          PASEO_BASE_DIGEST=$(curl -sfI \
             -H "Authorization: Bearer $GHCR_TOKEN" \
             -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
             https://ghcr.io/v2/getpaseo/paseo/manifests/latest \
             | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
 
-          if [ -z "$PASEO_VER" ] || [ "$PASEO_VER" == "null" ]; then
+          if [ -z "$PASEO_BASE_DIGEST" ] || [ "$PASEO_BASE_DIGEST" == "null" ]; then
             echo "::error::Impossibile determinare il digest di ghcr.io/getpaseo/paseo:latest"
             exit 1
           fi
@@ -49,10 +56,26 @@ jobs:
           OPENCODE_VER=$(npm_version '@opencode/cli')
           PI_VER=$(npm_version '@earendil-works/pi-coding-agent')
 
-          COMBINED_STR="paseo:$PASEO_VER|claude:$CLAUDE_VER|codex:$CODEX_VER|opencode:$OPENCODE_VER|pi:$PI_VER"
+          # Antigravity CLI non e' su npm: la versione si legge dal manifest
+          # usato dallo script di installazione ufficiale, ricavandone l'URL
+          # dallo script stesso per seguirne eventuali cambiamenti.
+          AGY_BASE_URL=$(curl -fsSL https://antigravity.google/cli/install.sh \
+            | sed -n 's/^DOWNLOAD_BASE_URL="\([^"]*\)".*/\1/p')
+          AGY_VER=$(curl -sf "$AGY_BASE_URL/manifests/linux_amd64.json" | jq -r '.version' || true)
+          if [ -z "$AGY_BASE_URL" ] || [ -z "$AGY_VER" ] || [ "$AGY_VER" == "null" ]; then
+            echo "::error::Impossibile determinare la versione di Antigravity CLI"
+            exit 1
+          fi
+
+          COMBINED_STR="paseo:$PASEO_BASE_DIGEST|claude:$CLAUDE_VER|codex:$CODEX_VER|opencode:$OPENCODE_VER|pi:$PI_VER|agy:$AGY_VER"
           VERSION_HASH=$(echo -n "$COMBINED_STR" | sha256sum | cut -d' ' -f1)
 
           echo "Versioni rilevate: $COMBINED_STR"
+          echo "paseo_base_digest=$PASEO_BASE_DIGEST" >> "$GITHUB_OUTPUT"
+          echo "claude_ver=$CLAUDE_VER" >> "$GITHUB_OUTPUT"
+          echo "codex_ver=$CODEX_VER" >> "$GITHUB_OUTPUT"
+          echo "opencode_ver=$OPENCODE_VER" >> "$GITHUB_OUTPUT"
+          echo "pi_ver=$PI_VER" >> "$GITHUB_OUTPUT"
           echo "hash=$VERSION_HASH" >> $GITHUB_OUTPUT
 
       - name: Controlla la cache delle versioni precedenti
@@ -76,6 +99,8 @@ jobs:
     needs: check-upstream
     if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    env:
+      PASEO_BASE_IMAGE: ghcr.io/getpaseo/paseo@${{ needs.check-upstream.outputs.paseo_base_digest }}
     permissions:
       contents: read
       packages: write
@@ -98,9 +123,17 @@ jobs:
         id: base-info
         run: |
           set -euo pipefail
-          docker pull ghcr.io/getpaseo/paseo:latest
-          ENTRYPOINT_JSON=$(docker inspect --format='{{json .Config.Entrypoint}}' ghcr.io/getpaseo/paseo:latest)
-          CMD_JSON=$(docker inspect --format='{{json .Config.Cmd}}' ghcr.io/getpaseo/paseo:latest)
+          docker pull "$PASEO_BASE_IMAGE"
+          PASEO_VERSION=$(docker run --rm --entrypoint sh "$PASEO_BASE_IMAGE" -ec '
+            node -p "require(process.argv[1]).version" \
+              "$(npm root -g)/@getpaseo/server/package.json"
+          ')
+          case "$PASEO_VERSION" in
+            ""|undefined|null) echo "::error::Versione di Paseo Server mancante"; exit 1 ;;
+          esac
+          echo "paseo_version=$PASEO_VERSION" >> "$GITHUB_OUTPUT"
+          ENTRYPOINT_JSON=$(docker inspect --format='{{json .Config.Entrypoint}}' "$PASEO_BASE_IMAGE")
+          CMD_JSON=$(docker inspect --format='{{json .Config.Cmd}}' "$PASEO_BASE_IMAGE")
           COMBINED_JSON=$(jq -c -n --argjson e "$ENTRYPOINT_JSON" --argjson c "$CMD_JSON" '{entrypoint: ($e // []), cmd: ($c // [])}')
           if [ "$(echo "$COMBINED_JSON" | jq '(.entrypoint + .cmd) | length')" -eq 0 ]; then
             echo "::error::L'immagine di Paseo non definisce ENTRYPOINT né CMD"
@@ -116,6 +149,7 @@ jobs:
         run: echo "IMAGE_NAME=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
 
       - name: Costruisci e Pubblica l'immagine
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: ./paseo-custom
@@ -127,8 +161,57 @@ jobs:
           provenance: false
           sbom: false
           build-args: |
+            PASEO_BASE_IMAGE=${{ env.PASEO_BASE_IMAGE }}
+            CLAUDE_VER=${{ needs.check-upstream.outputs.claude_ver }}
+            CODEX_VER=${{ needs.check-upstream.outputs.codex_ver }}
+            OPENCODE_VER=${{ needs.check-upstream.outputs.opencode_ver }}
+            PI_VER=${{ needs.check-upstream.outputs.pi_ver }}
             BASE_DEFAULT_CMD=${{ steps.base-info.outputs.base_cmd }}
+            DEPS_HASH=${{ needs.check-upstream.outputs.deps_hash }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.base-info.outputs.paseo_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/mario-tux/my-docker-images
+            org.opencontainers.image.base.name=ghcr.io/getpaseo/paseo:latest
+            org.opencontainers.image.base.digest=${{ needs.check-upstream.outputs.paseo_base_digest }}
+            io.github.mario-tux.paseo-custom.claude-code.version=${{ needs.check-upstream.outputs.claude_ver }}
+            io.github.mario-tux.paseo-custom.codex.version=${{ needs.check-upstream.outputs.codex_ver }}
+            io.github.mario-tux.paseo-custom.opencode.version=${{ needs.check-upstream.outputs.opencode_ver }}
+            io.github.mario-tux.paseo-custom.pi.version=${{ needs.check-upstream.outputs.pi_ver }}
           tags: |
             ghcr.io/${{ env.IMAGE_NAME }}/paseo-custom:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verifica le label pubblicate, i pacchetti e il comando originale
+        env:
+          IMAGE: ghcr.io/${{ env.IMAGE_NAME }}/paseo-custom@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          labels=$(skopeo inspect --authfile "$HOME/.docker/config.json" --config "docker://$IMAGE" | jq -e '.config.Labels')
+          jq . <<< "$labels"
+
+          check_version() {
+            local declared installed
+            declared=$(jq -er --arg key "$1" '.[$key] | strings | select(length > 0)' <<< "$labels")
+            installed=$(docker run --rm --entrypoint sh "$IMAGE" -ec '
+              node -p "require(process.argv[1]).version" "$(npm root -g)/$1/package.json"
+            ' sh "$2")
+            if [[ "$declared" != "$installed" ]]; then
+              echo "::error::$2 dichiara $installed nel package.json e $declared nella label"
+              return 1
+            fi
+          }
+          prefix=io.github.mario-tux.paseo-custom
+          check_version org.opencontainers.image.version @getpaseo/server
+          check_version "$prefix.claude-code.version" @anthropic-ai/claude-code
+          check_version "$prefix.codex.version" @openai/codex
+          check_version "$prefix.opencode.version" @opencode/cli
+          check_version "$prefix.pi.version" @earendil-works/pi-coding-agent
+
+          expected=$(docker image inspect "$PASEO_BASE_IMAGE" | jq -c '.[0].Config | (.Entrypoint // []) + (.Cmd // [])')
+          actual=$(docker run --rm --entrypoint sh "$IMAGE" -ec '
+            . /usr/local/share/paseo-custom/default-cmd.sh
+            node -e "console.log(JSON.stringify(process.argv.slice(1)))" -- "$@"
+          ')
+          jq -en --argjson expected "$expected" --argjson actual "$actual" '$expected == $actual'
