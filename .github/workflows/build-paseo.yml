@@ -124,13 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           docker pull "$PASEO_BASE_IMAGE"
-          PASEO_VERSION=$(docker run --rm --entrypoint sh "$PASEO_BASE_IMAGE" -ec '
-            node -p "require(process.argv[1]).version" \
-              "$(npm root -g)/@getpaseo/server/package.json"
-          ')
-          case "$PASEO_VERSION" in
-            ""|undefined|null) echo "::error::Versione di Paseo Server mancante"; exit 1 ;;
-          esac
+          PASEO_VERSION=$(docker run --rm -i --entrypoint sh "$PASEO_BASE_IMAGE" -es -- @getpaseo/server < paseo-custom/ci/package-version.sh)
           echo "paseo_version=$PASEO_VERSION" >> "$GITHUB_OUTPUT"
           ENTRYPOINT_JSON=$(docker inspect --format='{{json .Config.Entrypoint}}' "$PASEO_BASE_IMAGE")
           CMD_JSON=$(docker inspect --format='{{json .Config.Cmd}}' "$PASEO_BASE_IMAGE")
@@ -194,9 +188,7 @@ jobs:
           check_version() {
             local declared installed
             declared=$(jq -er --arg key "$1" '.[$key] | strings | select(length > 0)' <<< "$labels")
-            installed=$(docker run --rm --entrypoint sh "$IMAGE" -ec '
-              node -p "require(process.argv[1]).version" "$(npm root -g)/$1/package.json"
-            ' sh "$2")
+            installed=$(docker run --rm -i --entrypoint sh "$IMAGE" -es -- "$2" < paseo-custom/ci/package-version.sh)
             if [[ "$declared" != "$installed" ]]; then
               echo "::error::$2 dichiara $installed nel package.json e $declared nella label"
               return 1
